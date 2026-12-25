@@ -7,11 +7,24 @@ import struct, json, os, math
 from typing import Optional
 
 
+def _image_bytes(src):
+    """Image source -> (bytes, mime). src is a path or raw PNG/JPEG bytes."""
+    if isinstance(src, (bytes, bytearray)):
+        data = bytes(src)
+    else:
+        with open(src, 'rb') as f:
+            data = f.read()
+    mime = "image/jpeg" if data[:3] == b'\xff\xd8\xff' else "image/png"
+    return data, mime
+
+
 def write_glb(output_path: str, vertices: list, normals: list, uvs: list,
               indices: list, bones: list = None, transforms: list = None,
               bone_indices: list = None, bone_weights: list = None,
-              texture_path: str = None, mesh_name: str = "mesh"):
-    """Write a complete .glb file with optional skeleton and texture.
+              texture_path: str = None, mesh_name: str = "mesh",
+              submeshes: list = None, materials: list = None,
+              animations: list = None):
+    """Write a complete .glb file with optional skeleton, materials and animations.
 
     Args:
         vertices: list of (x,y,z) float tuples
@@ -20,16 +33,27 @@ def write_glb(output_path: str, vertices: list, normals: list, uvs: list,
         indices: list of int (triangle indices, 3 per face)
         bones: list of {"name": str, "parent": int} dicts
         transforms: list of {"rotation": [x,y,z,w], "translation": [x,y,z], "scale": [x,y,z]}
-        bone_indices: list of (b0,b1,b2,b3) uint16 tuples per vertex
-        bone_weights: list of (w0,w1,w2,w3) float tuples per vertex
-        texture_path: path to PNG/JPG texture file
+        bone_indices: per-vertex tuples of up to 8 joint indices
+        bone_weights: per-vertex tuples of matching float weights
+        texture_path: path to a base-colour PNG/JPG (shorthand for a one-material list)
         mesh_name: name for the mesh node
+        submeshes: list of (first_index, index_count, material_index); one primitive each
+        materials: list of dicts with optional keys name, base_color, normal,
+            metallic_roughness, occlusion, emissive (path or PNG/JPEG bytes),
+            occlusion_from_mr (bool: occlusion lives in the R channel of
+            metallic_roughness), roughness, metallic, double_sided
+        animations: list of {"name": str, "channels": [{"joint": bone index,
+            "path": "translation"|"rotation"|"scale", "times": [...], "values": [...]}]}
     """
     nverts = len(vertices)
     nidx = len(indices)
     has_skeleton = bones is not None and len(bones) > 0
     has_skin = has_skeleton and bone_indices is not None
-    has_texture = texture_path is not None and os.path.exists(texture_path)
+    if materials is None and texture_path is not None and os.path.exists(texture_path):
+        materials = [{"base_color": texture_path, "roughness": 0.8, "metallic": 0.0,
+                      "double_sided": True}]
+    if not submeshes:
+        submeshes = [(0, nidx, 0)]
 
     # Build binary buffer
     buf = bytearray()
@@ -68,17 +92,23 @@ def write_glb(output_path: str, vertices: list, normals: list, uvs: list,
         accessors.append(acc)
         return idx
 
-    # --- Indices ---
+    # --- Indices (one accessor per submesh, sharing one buffer view) ---
     use_u32 = max(indices) >= 65535
     if use_u32:
         idx_data = struct.pack(f'<{nidx}I', *indices)
-        idx_comp = 5125  # UNSIGNED_INT
+        idx_comp, idx_size = 5125, 4  # UNSIGNED_INT
     else:
         idx_data = struct.pack(f'<{nidx}H', *indices)
-        idx_comp = 5123  # UNSIGNED_SHORT
+        idx_comp, idx_size = 5123, 2  # UNSIGNED_SHORT
     idx_bv = add_buffer_view(idx_data, target=34963)
-    idx_acc = add_accessor(idx_bv, idx_comp, nidx, "SCALAR",
-                           mins=[min(indices)], maxs=[max(indices)])
+    idx_accs = []
+    for first, count, _mat in submeshes:
+        part = indices[first:first + count]
+        acc = add_accessor(idx_bv, idx_comp, count, "SCALAR",
+                           mins=[min(part)], maxs=[max(part)])
+        if first:
+            accessors[acc]["byteOffset"] = first * idx_size
+        idx_accs.append(acc)
 
     # --- Positions ---
     pos_data = b''.join(struct.pack('<fff', *v) for v in vertices)
@@ -104,17 +134,24 @@ def write_glb(output_path: str, vertices: list, normals: list, uvs: list,
         uv_bv = add_buffer_view(uv_data, target=34962)
         uv_acc = add_accessor(uv_bv, 5126, nverts, "VEC2")
 
-    # --- Skin weights ---
-    joints_acc = None
-    weights_acc = None
+    # --- Skin weights: JOINTS_0/WEIGHTS_0, plus JOINTS_1/WEIGHTS_1 past 4 influences ---
+    joint_sets = []  # [(joints_acc, weights_acc), ...]
     if has_skin and len(bone_indices) == nverts:
-        joints_data = b''.join(struct.pack('<HHHH', *bi) for bi in bone_indices)
-        joints_bv = add_buffer_view(joints_data, target=34962)
-        joints_acc = add_accessor(joints_bv, 5123, nverts, "VEC4")  # UNSIGNED_SHORT
-
-        weights_data = b''.join(struct.pack('<ffff', *bw) for bw in bone_weights)
-        weights_bv = add_buffer_view(weights_data, target=34962)
-        weights_acc = add_accessor(weights_bv, 5126, nverts, "VEC4")
+        width = max(len(bi) for bi in bone_indices)
+        width = 4 if width <= 4 else 8
+        for set_i in range(width // 4):
+            lo = set_i * 4
+            j_data = bytearray()
+            w_data = bytearray()
+            for bi, bw in zip(bone_indices, bone_weights):
+                js = (list(bi[lo:lo + 4]) + [0, 0, 0, 0])[:4]
+                ws = (list(bw[lo:lo + 4]) + [0.0, 0.0, 0.0, 0.0])[:4]
+                js = [j if w > 0 else 0 for j, w in zip(js, ws)]
+                j_data += struct.pack('<4H', *js)
+                w_data += struct.pack('<4f', *ws)
+            j_acc = add_accessor(add_buffer_view(bytes(j_data), target=34962), 5123, nverts, "VEC4")
+            w_acc = add_accessor(add_buffer_view(bytes(w_data), target=34962), 5126, nverts, "VEC4")
+            joint_sets.append((j_acc, w_acc))
 
     # --- Inverse bind matrices (for skeleton) ---
     ibm_acc = None
@@ -125,21 +162,40 @@ def write_glb(output_path: str, vertices: list, normals: list, uvs: list,
         ibm_bv = add_buffer_view(ibm_data)
         ibm_acc = add_accessor(ibm_bv, 5126, len(bones), "MAT4")
 
-    # --- Texture ---
-    tex_idx = None
-    if has_texture:
-        tex_data = open(texture_path, 'rb').read()
-        while len(buf) % 4 != 0:
-            buf.append(0)
-        tex_offset = len(buf)
-        buf.extend(tex_data)
-        ext = os.path.splitext(texture_path)[1].lower()
-        mime = "image/png" if ext == ".png" else "image/jpeg"
-        tex_bv_idx = len(buffer_views)
-        buffer_views.append({
-            "buffer": 0, "byteOffset": tex_offset, "byteLength": len(tex_data)
-        })
-        tex_idx = 0  # will be set below
+    # --- Images / textures ---
+    images, textures = [], []
+
+    def add_texture(src):
+        data, mime = _image_bytes(src)
+        bv = add_buffer_view(data)
+        images.append({"bufferView": bv, "mimeType": mime})
+        textures.append({"source": len(images) - 1})
+        return len(textures) - 1
+
+    gltf_materials = []
+    for m in materials or []:
+        pbr = {"metallicFactor": m.get("metallic", 1.0 if m.get("metallic_roughness") else 0.0),
+               "roughnessFactor": m.get("roughness", 1.0 if m.get("metallic_roughness") else 0.8)}
+        mat = {"pbrMetallicRoughness": pbr}
+        if m.get("name"):
+            mat["name"] = m["name"]
+        if m.get("base_color"):
+            pbr["baseColorTexture"] = {"index": add_texture(m["base_color"])}
+        if m.get("metallic_roughness"):
+            mr_tex = add_texture(m["metallic_roughness"])
+            pbr["metallicRoughnessTexture"] = {"index": mr_tex}
+            if m.get("occlusion_from_mr"):
+                mat["occlusionTexture"] = {"index": mr_tex}
+        if m.get("normal"):
+            mat["normalTexture"] = {"index": add_texture(m["normal"])}
+        if m.get("occlusion") and "occlusionTexture" not in mat:
+            mat["occlusionTexture"] = {"index": add_texture(m["occlusion"])}
+        if m.get("emissive"):
+            mat["emissiveTexture"] = {"index": add_texture(m["emissive"])}
+            mat["emissiveFactor"] = m.get("emissive_factor", [1.0, 1.0, 1.0])
+        if m.get("double_sided"):
+            mat["doubleSided"] = True
+        gltf_materials.append(mat)
 
     # Build glTF JSON
     gltf = {
@@ -153,34 +209,30 @@ def write_glb(output_path: str, vertices: list, normals: list, uvs: list,
         "buffers": [{"byteLength": len(buf)}],
     }
 
-    # --- Mesh primitive ---
+    # --- Mesh primitives ---
     attributes = {"POSITION": pos_acc}
     if norm_acc is not None:
         attributes["NORMAL"] = norm_acc
     if uv_acc is not None:
         attributes["TEXCOORD_0"] = uv_acc
-    if joints_acc is not None:
-        attributes["JOINTS_0"] = joints_acc
-    if weights_acc is not None:
-        attributes["WEIGHTS_0"] = weights_acc
+    for set_i, (j_acc, w_acc) in enumerate(joint_sets):
+        attributes[f"JOINTS_{set_i}"] = j_acc
+        attributes[f"WEIGHTS_{set_i}"] = w_acc
 
-    primitive = {"attributes": attributes, "indices": idx_acc}
+    if images:
+        gltf["images"] = images
+        gltf["textures"] = textures
+    if gltf_materials:
+        gltf["materials"] = gltf_materials
 
-    # Material with texture
-    if has_texture:
-        gltf["images"] = [{"bufferView": tex_bv_idx, "mimeType": mime}]
-        gltf["textures"] = [{"source": 0}]
-        gltf["materials"] = [{
-            "pbrMetallicRoughness": {
-                "baseColorTexture": {"index": 0},
-                "metallicFactor": 0.0,
-                "roughnessFactor": 0.8,
-            },
-            "doubleSided": True,
-        }]
-        primitive["material"] = 0
+    primitives = []
+    for (first, count, mat_i), acc in zip(submeshes, idx_accs):
+        prim = {"attributes": attributes, "indices": acc}
+        if gltf_materials:
+            prim["material"] = min(max(mat_i, 0), len(gltf_materials) - 1)
+        primitives.append(prim)
 
-    gltf["meshes"].append({"name": mesh_name, "primitives": [primitive]})
+    gltf["meshes"].append({"name": mesh_name, "primitives": primitives})
 
     # --- Nodes ---
     if has_skeleton:
@@ -221,8 +273,34 @@ def write_glb(output_path: str, vertices: list, normals: list, uvs: list,
                 "joints": list(range(bone_node_start, bone_node_start + len(bones))),
                 "skeleton": root_bones[0] if root_bones else bone_node_start,
             }]
+
+        # Animations (node TRS channels on bone nodes)
+        time_accs = {}
+        gltf_anims = []
+        for anim in animations or []:
+            samplers, channels = [], []
+            for ch in anim["channels"]:
+                times = [float(t) for t in ch["times"]]
+                key = tuple(times)
+                if key not in time_accs:
+                    bv = add_buffer_view(struct.pack(f'<{len(times)}f', *times))
+                    time_accs[key] = add_accessor(bv, 5126, len(times), "SCALAR",
+                                                  mins=[min(times)], maxs=[max(times)])
+                width = 4 if ch["path"] == "rotation" else 3
+                flat = [float(c) for v in ch["values"] for c in v]
+                bv = add_buffer_view(struct.pack(f'<{len(flat)}f', *flat))
+                out_acc = add_accessor(bv, 5126, len(ch["values"]), "VEC4" if width == 4 else "VEC3")
+                samplers.append({"input": time_accs[key], "output": out_acc, "interpolation": "LINEAR"})
+                channels.append({"sampler": len(samplers) - 1,
+                                 "target": {"node": bone_node_start + ch["joint"], "path": ch["path"]}})
+            if channels:
+                gltf_anims.append({"name": anim["name"], "samplers": samplers, "channels": channels})
+        if gltf_anims:
+            gltf["animations"] = gltf_anims
     else:
         gltf["nodes"].append({"name": mesh_name, "mesh": 0})
+
+    gltf["buffers"] = [{"byteLength": len(buf)}]
 
     # --- Write GLB ---
     json_str = json.dumps(gltf, separators=(',', ':'))

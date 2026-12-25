@@ -706,6 +706,57 @@ def decompress_zlib_bulkdata(data: bytes, search_start: int = 0) -> Optional[byt
 # Texture Extractor — extracts PNG/raw pixel data from texture .uassets
 # ============================================================================
 
+def _png_swap_rb(png: bytes) -> bytes:
+    """Swap the R and B channels of an 8/16-bit RGB(A) PNG without decoding it.
+
+    PNG filters predict each byte only from the same byte position of the
+    neighbouring pixels (left, up, up-left), i.e. from the same channel, so
+    permuting channel bytes inside every pixel of the filtered scanlines is
+    exactly the same as permuting them in the decoded image.
+    Returns the input unchanged if the PNG is not a layout this handles.
+    """
+    pos, chunks, idat, ihdr = 8, [], bytearray(), None
+    while pos + 12 <= len(png):
+        ln = struct.unpack_from('>I', png, pos)[0]
+        typ = png[pos + 4:pos + 8]
+        body = png[pos + 8:pos + 8 + ln]
+        pos += 12 + ln
+        if typ == b'IHDR':
+            ihdr = body
+        if typ == b'IDAT':
+            if not idat:
+                chunks.append((b'IDAT', None))
+            idat += body
+        else:
+            chunks.append((typ, body))
+    if ihdr is None or not idat:
+        return png
+    w, h, depth, ctype, _comp, _filt, interlace = struct.unpack('>IIBBBBB', ihdr)
+    if ctype not in (2, 6) or depth not in (8, 16) or interlace:
+        return png
+    cb = depth // 8
+    bpp = (3 if ctype == 2 else 4) * cb
+    raw = bytearray(zlib.decompress(bytes(idat)))
+    stride = 1 + w * bpp
+    if len(raw) != stride * h:
+        return png
+    for row in range(h):
+        s = row * stride + 1
+        e = s + w * bpp
+        for k in range(cb):
+            r_sl = slice(s + k, e, bpp)
+            b_sl = slice(s + 2 * cb + k, e, bpp)
+            r, b = raw[r_sl], raw[b_sl]
+            raw[r_sl], raw[b_sl] = b, r
+    out = bytearray(png[:8])
+    for typ, body in chunks:
+        if body is None:
+            typ, body = b'IDAT', zlib.compress(bytes(raw), 6)
+        out += struct.pack('>I', len(body)) + typ + body
+        out += struct.pack('>I', zlib.crc32(typ + body) & 0xFFFFFFFF)
+    return bytes(out)
+
+
 def extract_texture(uasset_path: str, output_path: Optional[str] = None) -> Optional[dict]:
     """Extract texture from a .uasset file. Returns info dict, writes PNG if output_path given."""
     data = open(uasset_path, 'rb').read()
@@ -746,6 +797,11 @@ def extract_texture(uasset_path: str, output_path: Optional[str] = None) -> Opti
 
     # Check if decompressed data is a PNG
     is_png = raw_data[:4] == b'\x89PNG'
+
+    if is_png and info.get("method") == "zlib_chunked" and b'TSF_BGRA8' in data:
+        # UE4 stores BGRA8 texture sources as PNGs with B and R exchanged
+        raw_data = _png_swap_rb(raw_data)
+        info["channels_fixed"] = "BGRA->RGBA"
 
     if is_png:
         info["format"] = "png"

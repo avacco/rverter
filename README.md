@@ -179,6 +179,18 @@ This tool reads asset files that **you** have licensed. rverter does not circumv
 - Synty, Epic, Unity asset licenses typically allow use in your own projects
 - rverter converts between formats — it does not create or distribute assets
 
+## Changes in this fork
+
+Fork of [SandraK82/rverter](https://github.com/SandraK82/rverter). Modified files are listed in the git history; summary:
+
+- **UE4 skeletal meshes** (`tools/skeletal_mesh_extractor.py`, new `tools/ue4_package.py`): reads the UE4 `FStaticLODModel` layout (sections with merged chunks, ~UE 4.13–4.19), which also covers old UE4 assets inside UE5 projects that were never resaved. Bone indices are remapped through each section's BoneMap; up to 8 influences per vertex.
+- **Coordinate conversion** (new `tools/ue_coords.py`): Unreal (left-handed, Z-up, cm) → glTF (right-handed, Y-up, m) is now a reflection `(x, z, y)`, so models are no longer mirrored, and positions are scaled to metres. No V flip on UVs (Unreal and glTF share the top-left origin).
+- **GLB output** (`tools/gltf_writer.py`): `JOINTS_1`/`WEIGHTS_1`, multiple primitives, full PBR materials (base colour, normal, ORM, emissive) and embedded animations. Materials are built from the textures the mesh's material imports; with Pillow installed the normal map's green channel is flipped (DirectX → OpenGL) and occlusion/roughness/metallic are repacked for glTF.
+- **Animations** (`tools/anim_extractor.py`): tracks are read from the AnimSequence export and mapped to bones by `AnimationTrackNames` / `TrackToSkeletonMapTable`; key times follow `SequenceLength / (NumFrames - 1)`. Animations sharing a Skeleton are embedded in the mesh's GLB.
+- **Textures** (`tools/uasset_extractor.py`): UE4 `TSF_BGRA8` source PNGs had R and B swapped; they are fixed without decoding the image.
+
+Tested on a UE4.16-era creature pack (19/19 skeletal meshes) and checked against an editor FBX export in Blender 5.3. The UE5 skeletal-mesh path keeps its original parsing but now uses the new coordinate conversion; it has not been re-tested.
+
 ## License
 
 GPL-3.0 — see [LICENSE](LICENSE)

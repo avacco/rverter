@@ -1,125 +1,173 @@
 #!/usr/bin/env python3
 """
-UE5 Animation Extractor for rverter.
-Reads FRawAnimSequenceTrack data from AnimSequence .uasset files.
-Each track = 1 bone with Position + Rotation + Scale keyframes.
+Animation Extractor for rverter.
+Reads FRawAnimSequenceTrack data (RawAnimationData) from AnimSequence .uasset files.
+Each track = 1 bone with Position + Rotation + Scale keyframes, in bone-local space.
+
+For UE4 packages the AnimSequence export is located through the export table, and
+its tagged properties give the track -> bone mapping (AnimationTrackNames /
+TrackToSkeletonMapTable), NumFrames and SequenceLength. Other packages fall back
+to scanning the whole file for the track pattern.
 """
 import struct, json, sys, os
 from typing import Optional
 
+sys.path.insert(0, os.path.dirname(__file__))
+import ue_coords
+from ue4_package import UE4Package
 
-def extract_animation(uasset_path: str, output_dir: str = None, fps: float = 30.0):
-    """Extract animation tracks from a UAnimSequence .uasset."""
-    data = open(uasset_path, 'rb').read()
-    name = os.path.basename(uasset_path).replace('.uasset', '')
 
-    # Try decompressing zlib BulkData first (UE4/UE5 assets may compress anim data)
-    try:
-        import sys
-        sys.path.insert(0, os.path.dirname(__file__))
-        from uasset_extractor import decompress_zlib_bulkdata
-        raw = decompress_zlib_bulkdata(data)
-        if raw and len(raw) > len(data) // 2:
-            data = raw  # Use decompressed data for track search
-    except Exception:
-        pass
+def _scan_raw_tracks(data: bytes, start: int, stop: int, expected: Optional[int] = None):
+    """Find FRawAnimSequenceTrack entries by their BulkSerialize pattern.
 
-    # Find all animation tracks by BulkSerialize pattern:
-    # PosKeys: ElementSize(12) + Count + N×12 bytes
-    # RotKeys: ElementSize(16) + Count + N×16 bytes
-    # ScaleKeys: ElementSize(12) + Count + N×12 bytes
+    PosKeys:   ElementSize(12) + Count + N x FVector
+    RotKeys:   ElementSize(16) + Count + N x FQuat
+    ScaleKeys: ElementSize(12) + Count + N x FVector
+    Values are returned in Unreal space, unconverted.
+    """
     tracks = []
-    off = 0
-    while off < len(data) - 30:
-        pos_es = struct.unpack_from('<i', data, off)[0]
-        if pos_es != 12:
+    off = start
+    stop = min(stop, len(data)) - 24
+    while off < stop:
+        if expected is not None and len(tracks) >= expected:
+            break
+        pos_es, pos_ct = struct.unpack_from('<ii', data, off)
+        if pos_es != 12 or not 1 <= pos_ct <= 100000:
             off += 1
             continue
-
-        pos_ct = struct.unpack_from('<i', data, off + 4)[0]
-        if not 1 <= pos_ct <= 10000:
-            off += 1
-            continue
-
         rot_off = off + 8 + pos_ct * 12
         if rot_off + 8 > len(data):
             off += 1
             continue
-
-        rot_es = struct.unpack_from('<i', data, rot_off)[0]
-        rot_ct = struct.unpack_from('<i', data, rot_off + 4)[0]
-        if rot_es != 16 or rot_ct < 1:
+        rot_es, rot_ct = struct.unpack_from('<ii', data, rot_off)
+        if rot_es != 16 or not 1 <= rot_ct <= 100000:
             off += 1
             continue
-
         scale_off = rot_off + 8 + rot_ct * 16
         if scale_off + 8 > len(data):
             off += 1
             continue
-
-        scale_es = struct.unpack_from('<i', data, scale_off)[0]
-        scale_ct = struct.unpack_from('<i', data, scale_off + 4)[0]
-        if scale_es != 12:
+        scale_es, scale_ct = struct.unpack_from('<ii', data, scale_off)
+        if scale_es != 12 or not 0 <= scale_ct <= 100000:
+            off += 1
+            continue
+        end = scale_off + 8 + scale_ct * 12
+        if end > len(data):
             off += 1
             continue
 
-        # Read keyframes
-        pos_keys = []
-        for k in range(pos_ct):
-            x, y, z = struct.unpack_from('<fff', data, off + 8 + k * 12)
-            pos_keys.append([x, z, -y])  # UE Z-up → Y-up
-
-        rot_keys = []
-        for k in range(rot_ct):
-            qx, qy, qz, qw = struct.unpack_from('<ffff', data, rot_off + 8 + k * 16)
-            rot_keys.append([qx, qz, -qy, qw])  # UE Z-up → Y-up
-
-        scale_keys = []
-        for k in range(scale_ct):
-            sx, sy, sz = struct.unpack_from('<fff', data, scale_off + 8 + k * 12)
-            scale_keys.append([sx, sz, sy])
-
         tracks.append({
-            "pos_keys": pos_keys,
-            "rot_keys": rot_keys,
-            "scale_keys": scale_keys,
+            "pos": [struct.unpack_from('<fff', data, off + 8 + k * 12) for k in range(pos_ct)],
+            "rot": [struct.unpack_from('<ffff', data, rot_off + 8 + k * 16) for k in range(rot_ct)],
+            "scale": [struct.unpack_from('<fff', data, scale_off + 8 + k * 12) for k in range(scale_ct)],
         })
+        off = end
+    return tracks
 
-        # Advance past this track
-        off = scale_off + 8 + scale_ct * 12
+
+def read_animation(uasset_path: str) -> Optional[dict]:
+    """Read an AnimSequence in Unreal space.
+
+    Returns {"name", "skeleton", "track_names", "track_to_bone", "num_frames",
+    "sequence_length", "tracks"} or None if no animation data was found.
+    "track_to_bone" holds skeleton bone indices (None when unknown).
+    """
+    with open(uasset_path, 'rb') as f:
+        data = f.read()
+    name = os.path.basename(uasset_path).replace('.uasset', '')
+    info = {"name": name, "skeleton": None, "track_names": None, "track_to_bone": None,
+            "num_frames": None, "sequence_length": None}
+
+    pkg = UE4Package.open(data)
+    if pkg is not None:
+        export = pkg.find_export('AnimSequence')
+        if export is None:
+            return None  # a UE4 package that is not an animation
+        try:
+            props, tags_end = pkg.read_tags(export["serial_offset"])
+        except (struct.error, IndexError):
+            props, tags_end = {}, export["serial_offset"]
+        skel = pkg.imports_of_class('Skeleton')
+        info["skeleton"] = skel[0] if skel else None
+        info["track_names"] = pkg.prop_name_array(props, 'AnimationTrackNames')
+        table = pkg.prop_struct_array(props, 'TrackToSkeletonMapTable')
+        if table:
+            info["track_to_bone"] = [pkg.prop_int(t, 'BoneTreeIndex') for t in table]
+        info["num_frames"] = pkg.prop_int(props, 'NumFrames')
+        info["sequence_length"] = pkg.prop_float(props, 'SequenceLength')
+        expected = len(info["track_names"]) if info["track_names"] else (
+            len(info["track_to_bone"]) if info["track_to_bone"] else None)
+        tracks = _scan_raw_tracks(data, tags_end, export["serial_offset"] + export["serial_size"], expected)
+    else:
+        # Unknown package layout: try zlib BulkData, then scan everything
+        try:
+            from uasset_extractor import decompress_zlib_bulkdata
+            raw = decompress_zlib_bulkdata(data)
+            if raw and len(raw) > len(data) // 2:
+                data = raw
+        except Exception:
+            pass
+        tracks = _scan_raw_tracks(data, 0, len(data))
 
     if not tracks:
         return None
+    info["tracks"] = tracks
+    return info
 
-    num_keys = len(tracks[0]["pos_keys"])
-    duration = num_keys / fps
+
+def key_times(anim: dict, key_count: int, fps: float = 30.0) -> list:
+    """Key times in seconds, following UAnimSequence::GetIntervalPerKey."""
+    if key_count <= 1:
+        return [0.0]
+    length = anim.get("sequence_length")
+    if not length or length <= 0:
+        length = (key_count - 1) / fps
+    dt = length / (key_count - 1)
+    return [k * dt for k in range(key_count)]
+
+
+def extract_animation(uasset_path: str, output_dir: str = None, fps: float = 30.0):
+    """Extract animation tracks from a UAnimSequence .uasset to .anim.json (glTF space)."""
+    anim = read_animation(uasset_path)
+    if anim is None:
+        return None
+    name = anim["name"]
+    tracks = anim["tracks"]
+    num_keys = max(len(t["pos"]) for t in tracks)
+    times = key_times(anim, num_keys, fps)
+    duration = times[-1] if len(times) > 1 else 0.0
 
     info = {
         "name": name,
         "tracks": len(tracks),
         "keys_per_track": num_keys,
         "duration": round(duration, 3),
-        "fps": fps,
+        "fps": round((num_keys - 1) / duration, 3) if duration > 0 else fps,
     }
 
     if output_dir:
         os.makedirs(output_dir, exist_ok=True)
-
-        # Write animation as JSON (can be imported by glTF tools)
         anim_json = {
             "name": name,
-            "fps": fps,
+            "space": "glTF (Y-up, right-handed, metres)",
+            "skeleton": anim["skeleton"],
+            "fps": info["fps"],
             "duration": duration,
             "num_tracks": len(tracks),
             "num_keys": num_keys,
             "tracks": [],
         }
+        names = anim["track_names"] or []
+        mapping = anim["track_to_bone"] or []
         for i, track in enumerate(tracks):
             anim_json["tracks"].append({
-                "bone_index": i,
-                "position_keys": track["pos_keys"],
-                "rotation_keys": track["rot_keys"],
-                "scale_keys": track["scale_keys"],
+                "bone_index": mapping[i] if i < len(mapping) and mapping[i] is not None else i,
+                "bone_name": names[i] if i < len(names) else None,
+                "times": key_times(anim, len(track["pos"]), fps),
+                "position_keys": [list(ue_coords.pos(*v)) for v in track["pos"]],
+                "rotation_times": key_times(anim, len(track["rot"]), fps),
+                "rotation_keys": [list(ue_coords.quat(*q)) for q in track["rot"]],
+                "scale_keys": [list(ue_coords.scale(*s)) for s in track["scale"]],
             })
 
         json_path = os.path.join(output_dir, f"{name}.anim.json")
